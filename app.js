@@ -6,7 +6,7 @@ import { createStore } from "./store.js?v=5";
    - 主要門市、門市都由使用者自己輸入；頂部選單一次選一間主要門市
    - 班表格子：cells["yyyymmdd_員工id"] = { s: "am"|"pm"|"off", st: [門市id…], n: "備註" }
    ===================================================================== */
-const APP_VER = "v71";
+const APP_VER = "v72";
 const SHIFT = { am: "早班", pm: "晚班" };
 const SH1 = { am: "早", pm: "晚", any: "早晚" };
 const WD = ["日", "一", "二", "三", "四", "五", "六"];
@@ -1386,14 +1386,15 @@ function openCellEditor(eid, ds, ctx = realCtx()) {
   };
   const draw = () => {
     if (swapMode) { m.innerHTML = swapHtml(); return; }
-    const own = (eHubs(e).length ? eHubs(e) : [S.hub]).flatMap(storesOf), other = stores().filter(x => !own.includes(x));
+    // 上面列這個人「可以去的門市」（有勾可支援門市就照勾的，沒勾＝主要門市底下全部）；其他門市收在下面
+    const al = allowed(e).map(storeBy).filter(Boolean), own = al.length ? al : (eHubs(e).length ? eHubs(e) : [S.hub]).flatMap(storesOf), other = stores().filter(x => !own.includes(x));
     const o = s === "am" ? "pm" : "am";
     const cov = s === "am" || s === "pm" ? coverage(ds, s, get) : {}, cov2 = coverage(ds, o, get);
     const mk = (cv, sh, set, key) => x => { const by = (cv[x.id] || []).filter(p => p.id !== eid); return `<button class="pbtn ${set.has(x.id) ? "on" : ""} ${needs(x, sh) && !by.length && !set.has(x.id) ? "need" : ""}" data-${key}="${x.id}">${esc(x.name)}${by.length ? `<small>${esc(by.map(p => p.name).join("、"))}</small>` : needs(x, sh) ? "<small>沒人</small>" : ""}</button>`; };
     const btn = mk(cov, s, sel, "st"), btn2 = mk(cov2, o, sel2, "st2");
     const dbl = `<div class="dblbox"><label class="small"><input type="checkbox" id="ceX" ${x2on ? "checked" : ""}> 同一天另外排${SHIFT[o]}（雙班）</label>
       ${x2on ? `<div class="picker" style="margin-top:6px">${own.map(btn2).join("")}</div>
-        ${other.length ? `<details style="margin-top:8px"><summary class="small muted" style="cursor:pointer">其他主要門市的門市（支援）</summary><div class="picker" style="margin-top:6px">${other.map(btn2).join("")}</div></details>` : ""}
+        ${other.length ? `<details style="margin-top:8px" ${other.some(x => sel2.has(x.id)) ? "open" : ""}><summary class="small muted" style="cursor:pointer">其他門市（不在他的可去門市裡）</summary><div class="picker" style="margin-top:6px">${other.map(btn2).join("")}</div></details>` : ""}
         <input type="text" id="ceNote2" placeholder="${SHIFT[o]}備註（選填）" value="${esc(note2)}" style="width:100%;margin-top:8px">` : ""}</div>`;
     m.innerHTML = `<h2>${esc(e.name)}・${dLabel(ds)}</h2>
       ${av ? `<div class="avline">${AVL[av]}</div>` : ""}
@@ -1402,7 +1403,7 @@ function openCellEditor(eid, ds, ctx = realCtx()) {
         return `<div class="sub">選帶班人員（這天有上班的人）：新人會跟他同一班、跑一樣的門市</div><div class="picker">${ws.map(x => { const y = get(ds, x.id); return `<button class="pbtn ${tr === x.id ? "on" : ""}" data-tr="${x.id}">${esc(x.name)}<small>${SH1[y.s]}班 ${esc((y.st || []).map(sName).join("、"))}</small></button>`; }).join("") || `<span class="muted small">這天還沒有人排班，先排好帶班人員的班再來安排實習</span>`}</div>
         <input type="text" id="ceNote" placeholder="備註（選填，例：第 3 天實習）" value="${esc(note1)}" style="width:100%;margin-top:10px">`; })() : ""}
       ${s === "am" || s === "pm" ? `<div class="sub">選負責的門市（紅框＝這班還沒人負責）</div><div class="picker">${own.map(btn).join("")}</div>
-        ${other.length ? `<details style="margin-top:8px"><summary class="small muted" style="cursor:pointer">其他主要門市的門市（支援）</summary><div class="picker" style="margin-top:6px">${other.map(btn).join("")}</div></details>` : ""}
+        ${other.length ? `<details style="margin-top:8px" ${other.some(x => sel.has(x.id)) ? "open" : ""}><summary class="small muted" style="cursor:pointer">其他門市（不在他的可去門市裡）</summary><div class="picker" style="margin-top:6px">${other.map(btn).join("")}</div></details>` : ""}
         <input type="text" id="ceNote" placeholder="備註（選填）" value="${esc(note1)}" style="width:100%;margin-top:10px">${dbl}` : ""}
       <div class="actions">${c.s === "am" || c.s === "pm" ? `<button class="btn" data-x="swap" title="跟另一個人對調這天的班別和門市（用目前已存的班）">↔ 跟別人互換</button>` : ""}<span class="spacer"></span><button class="btn" data-x="cancel">取消</button><button class="btn primary" data-x="save">儲存</button></div>`;
   };
