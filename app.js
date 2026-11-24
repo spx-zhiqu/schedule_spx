@@ -6,7 +6,7 @@ import { createStore } from "./store.js?v=5";
    - 主要門市、門市都由使用者自己輸入；頂部選單一次選一間主要門市
    - 班表格子：cells["yyyymmdd_員工id"] = { s: "am"|"pm"|"off", st: [門市id…], n: "備註" }
    ===================================================================== */
-const APP_VER = "v70";
+const APP_VER = "v71";
 const SHIFT = { am: "早班", pm: "晚班" };
 const SH1 = { am: "早", pm: "晚", any: "早晚" };
 const WD = ["日", "一", "二", "三", "四", "五", "六"];
@@ -440,7 +440,7 @@ function personRows1(list, days, src, changed) {
       const bad = av && c && c.s !== "off" && (avBad(av, c.s) || (x2 && avBad(av, x2.s)));
       const ch = changed && changed(d.ds, e.id), h = cellHrs(c, d.ds, cov, src), h2 = cellHrs(x2, d.ds, cov, src);
       hrs += [...h, ...h2].reduce((a, x) => a + x, 0);
-      return `<td class="c ${c?.s ? "s-" + c.s : ""} ${x2 ? "s-dbl" : ""} ${bad ? "avbad" : ""} ${ch ? "chg" : ""} ${d.we ? "we" : ""}" ${src === cell && isAdmin() ? `data-act="editCell" data-e="${e.id}" data-ds="${d.ds}"` : ""} title="${esc(e.name + " " + dLabel(d.ds) + (av ? "\n" + AVL[av] : ""))}">${cellInner(c, av, h, d.ds, src, e.id, h2)}</td>`;
+      return `<td class="c ${c?.s ? "s-" + c.s : ""} ${x2 ? "s-dbl" : ""} ${bad ? "avbad" : ""} ${ch ? "chg" : ""} ${d.we ? "we" : ""}" ${isAdmin() && (src === cell || changed) ? `data-act="editCell" data-e="${e.id}" data-ds="${d.ds}"${src === cell ? "" : ' data-pv="1"'}` : ""} title="${esc(e.name + " " + dLabel(d.ds) + (av ? "\n" + AVL[av] : ""))}">${cellInner(c, av, h, d.ds, src, e.id, h2)}</td>`;
     }).join("");
     // 提醒：超過每週天數上限、連續上班太久、晚班隔天接早班（只是標示，不會擋）
     const warn = [], wkOver = Object.values(wk).filter(n => n > weekCap(e)).length;
@@ -522,7 +522,7 @@ function autoHtml() {
       ${p.notes.length ? `<span class="small" style="color:var(--warn)">${p.notes.map(esc).join("；")}</span>` : ""}
       <span class="spacer"></span><button class="btn" data-act="autoCancel">取消</button><button class="btn" data-act="autoRun">重新產生</button><button class="btn primary big" data-act="autoSave" ${nChg ? "" : "disabled"}>確認寫入</button>
     </div>
-    <p class="muted small">左上角有<b style="color:#2563eb">藍點</b>的是這次會改的格子。確認寫入後還是可以到「班表」點格子手動調整。</p>
+    <p class="muted small">左上角有<b style="color:#2563eb">藍點</b>的是這次會改的格子。預覽裡的格子可以直接點：改門市，或選「↔ 跟別人互換」，改完按「確認寫入」才會存檔（按「重新產生」會清掉手動調整）。確認寫入後還是可以到「班表」點格子調整。</p>
     <div class="scroll"><table class="sg ${S.dense ? "dense" : ""}">
       <thead><tr><th class="sticky">${esc(hub?.name)}</th>${days.map(d => `<th class="${d.today ? "today" : ""} ${d.we ? "we" : ""}">${d.m}/${d.d}<br>${d.wd}</th>`).join("")}<th>合計</th></tr>${missRow(days, src)}</thead>
       <tbody>${personRows(list, days, src, changed)}</tbody></table></div></div>`;
@@ -1121,7 +1121,7 @@ const ACT = {
   ovToday: () => { S.ovStart = mondayOf(todayDs()); render(); },
   month: el => { S.ym = shiftYm(S.ym, +el.dataset.n); render(); },
   assign: el => openAssign(el.dataset.store, el.dataset.ds, el.dataset.sh),
-  editCell: el => openCellEditor(el.dataset.e, el.dataset.ds),
+  editCell: el => openCellEditor(el.dataset.e, el.dataset.ds, el.dataset.pv ? previewCtx() : undefined),
   exportX: () => exportExcel(),
   exportApollo: () => exportApollo(),
   pubSched: () => publishSchedule(),
@@ -1133,6 +1133,7 @@ const ACT = {
     watchMonths();
     for (let i = 0; i < 50 && !monthsReady(neededMonths()); i++) await new Promise(r => setTimeout(r, 100));
     if (!monthsReady(neededMonths())) { toast("班表載入中，請稍等一下再按"); return; }
+    if (S.plan?.manual?.size && !confirm(`預覽裡有 ${S.plan.manual.size} 格是你手動調整的，重新產生會清掉這些調整，確定？`)) return;
     S.plan = autoPlan(); render();
   },
   autoCancel: () => { S.plan = null; render(); },
@@ -1334,16 +1335,60 @@ function closeModal() { $("#modalRoot").innerHTML = ""; }
 function toast(msg) { const t = $("#toast"); t.textContent = msg; t.hidden = false; clearTimeout(toast.t); toast.t = setTimeout(() => t.hidden = true, 2600); }
 
 // 編輯某人某天
-function openCellEditor(eid, ds) {
-  const e = empBy(eid), c = cell(ds, eid) || {}, av = avOf(ds, eid);
+// 格子編輯用的資料來源：班表（直接寫入）或自動排班預覽（只改預覽，按「確認寫入」才存）
+function realCtx() {
+  return {
+    get: cell,
+    set: async map => {
+      const byYm = {};
+      for (const [k, v] of Object.entries(map)) (byYm[ymOf(k.split("_")[0])] ||= {})[k] = v;
+      try { for (const [ym, m] of Object.entries(byYm)) await S.store.setCells(P("months", ym), m); return true; }
+      catch (e) { toast("儲存失敗：" + (e.code === "permission-denied" ? "沒有編輯權限" : e.message)); return false; }
+    },
+  };
+}
+function previewCtx() {
+  const p = S.plan;
+  return {
+    get: (ds, eid) => p.cells[ds + "_" + eid] !== undefined ? p.cells[ds + "_" + eid] : cell(ds, eid),
+    set: async map => { for (const [k, v] of Object.entries(map)) { p.cells[k] = v; (p.manual ||= new Set()).add(k); } render(); return true; },
+  };
+}
+function openCellEditor(eid, ds, ctx = realCtx()) {
+  const get = ctx.get;
+  const e = empBy(eid), c = get(ds, eid) || {}, av = avOf(ds, eid);
+  let swapMode = false;
   let s = c.tr ? "tr" : c.s || "", sel = new Set(c.st || []), tr = c.tr || "";
   // 雙班：同一天另外再排一個班（早＋晚）
   let x2on = !!xOf(c), sel2 = new Set(xOf(c)?.st || []), note1 = c.n || "", note2 = xOf(c)?.n || "";
   const keepNotes = () => { const a = m.querySelector("#ceNote"), b = m.querySelector("#ceNote2"); if (a) note1 = a.value; if (b) note2 = b.value; };
+  // 互換：兩個人這天的班（班別＋門市）整個對調；畫休、只上某班、可去門市不符只提醒，不擋
+  const brief = cc => !cc ? "沒排" : cc.s === "off" ? "休" : cc.tr ? "🎓 實習" : `${SH1[cc.s]} ${(cc.st || []).map(sName).join("、")}${xOf(cc) ? ` ＋${SH1[cc.x.s]} ${(cc.x.st || []).map(sName).join("、")}` : ""}`;
+  const swapWarn = (p, cc) => {
+    if (!cc || cc.s === "off" || cc.tr) return [];
+    const w = [], pav = avOf(ds, p.id), shs = [cc.s, xOf(cc)?.s].filter(Boolean);
+    if (pav && shs.some(sh => avBad(pav, sh))) w.push(`${p.name}${AVL[pav]}`);
+    if ((p.shift === "am" || p.shift === "pm") && shs.some(sh => sh !== p.shift)) w.push(`${p.name}只上${SHIFT[p.shift]}`);
+    const bad = allSt(cc).filter(id => storeBy(id) && !canGo(p, id));
+    if (bad.length) w.push(`${p.name}可去門市不含 ${bad.map(sName).join("、")}`);
+    return w;
+  };
+  const swapHtml = () => {
+    const mine = get(ds, eid), rank = x => { const c2 = get(ds, x.id); return !c2 || c2.s === "off" ? 2 : c2.s === mine?.s ? 0 : 1; };
+    const people = emps().filter(x => x.id !== eid && x.active !== false).sort((a, b) => rank(a) - rank(b));
+    return `<h2>${esc(e.name)}・${dLabel(ds)}</h2>
+      <div class="sub">跟誰互換這天的班？兩個人當天的班別和門市會整個對調。目前：${esc(brief(mine))}</div>
+      <div class="picker" style="grid-template-columns:repeat(auto-fill,minmax(150px,1fr))">${people.map(x => {
+        const c2 = get(ds, x.id), w = [...swapWarn(x, mine), ...swapWarn(e, c2)], blocked = !!(c2?.tr || mine?.tr);
+        return `<button class="pbtn ${w.length ? "need" : ""}" data-sw="${x.id}" ${blocked ? "disabled" : ""} title="${esc(blocked ? "實習人員的格子不能互換" : w.join("\n"))}">${esc(x.name)}<small>${esc(brief(c2))}</small>${w.length ? `<small>⚠ ${esc(w.join("；"))}</small>` : ""}</button>`;
+      }).join("")}</div>
+      <div class="actions"><button class="btn" data-x="back">返回</button><span class="spacer"></span><button class="btn" data-x="cancel">取消</button></div>`;
+  };
   const draw = () => {
+    if (swapMode) { m.innerHTML = swapHtml(); return; }
     const own = (eHubs(e).length ? eHubs(e) : [S.hub]).flatMap(storesOf), other = stores().filter(x => !own.includes(x));
     const o = s === "am" ? "pm" : "am";
-    const cov = s === "am" || s === "pm" ? coverage(ds, s) : {}, cov2 = coverage(ds, o);
+    const cov = s === "am" || s === "pm" ? coverage(ds, s, get) : {}, cov2 = coverage(ds, o, get);
     const mk = (cv, sh, set, key) => x => { const by = (cv[x.id] || []).filter(p => p.id !== eid); return `<button class="pbtn ${set.has(x.id) ? "on" : ""} ${needs(x, sh) && !by.length && !set.has(x.id) ? "need" : ""}" data-${key}="${x.id}">${esc(x.name)}${by.length ? `<small>${esc(by.map(p => p.name).join("、"))}</small>` : needs(x, sh) ? "<small>沒人</small>" : ""}</button>`; };
     const btn = mk(cov, s, sel, "st"), btn2 = mk(cov2, o, sel2, "st2");
     const dbl = `<div class="dblbox"><label class="small"><input type="checkbox" id="ceX" ${x2on ? "checked" : ""}> 同一天另外排${SHIFT[o]}（雙班）</label>
@@ -1353,19 +1398,29 @@ function openCellEditor(eid, ds) {
     m.innerHTML = `<h2>${esc(e.name)}・${dLabel(ds)}</h2>
       ${av ? `<div class="avline">${AVL[av]}</div>` : ""}
       <div class="seg" style="margin:8px 0">${[["", "清空"], ["off", "休"], ["am", "早班"], ["pm", "晚班"], ["tr", "🎓 實習"]].map(([k, v]) => `<button class="${s === k ? "on" : ""}" data-s="${k}">${v}</button>`).join("")}</div>
-      ${s === "tr" ? (() => { const ws = emps().filter(x => x.id !== eid && !x.trainee && (() => { const y = cell(ds, x.id); return y && (y.s === "am" || y.s === "pm") && !y.tr; })());
-        return `<div class="sub">選帶班人員（這天有上班的人）：新人會跟他同一班、跑一樣的門市</div><div class="picker">${ws.map(x => { const y = cell(ds, x.id); return `<button class="pbtn ${tr === x.id ? "on" : ""}" data-tr="${x.id}">${esc(x.name)}<small>${SH1[y.s]}班 ${esc((y.st || []).map(sName).join("、"))}</small></button>`; }).join("") || `<span class="muted small">這天還沒有人排班，先排好帶班人員的班再來安排實習</span>`}</div>
+      ${s === "tr" ? (() => { const ws = emps().filter(x => x.id !== eid && !x.trainee && (() => { const y = get(ds, x.id); return y && (y.s === "am" || y.s === "pm") && !y.tr; })());
+        return `<div class="sub">選帶班人員（這天有上班的人）：新人會跟他同一班、跑一樣的門市</div><div class="picker">${ws.map(x => { const y = get(ds, x.id); return `<button class="pbtn ${tr === x.id ? "on" : ""}" data-tr="${x.id}">${esc(x.name)}<small>${SH1[y.s]}班 ${esc((y.st || []).map(sName).join("、"))}</small></button>`; }).join("") || `<span class="muted small">這天還沒有人排班，先排好帶班人員的班再來安排實習</span>`}</div>
         <input type="text" id="ceNote" placeholder="備註（選填，例：第 3 天實習）" value="${esc(note1)}" style="width:100%;margin-top:10px">`; })() : ""}
       ${s === "am" || s === "pm" ? `<div class="sub">選負責的門市（紅框＝這班還沒人負責）</div><div class="picker">${own.map(btn).join("")}</div>
         ${other.length ? `<details style="margin-top:8px"><summary class="small muted" style="cursor:pointer">其他主要門市的門市（支援）</summary><div class="picker" style="margin-top:6px">${other.map(btn).join("")}</div></details>` : ""}
         <input type="text" id="ceNote" placeholder="備註（選填）" value="${esc(note1)}" style="width:100%;margin-top:10px">${dbl}` : ""}
-      <div class="actions"><span class="spacer"></span><button class="btn" data-x="cancel">取消</button><button class="btn primary" data-x="save">儲存</button></div>`;
+      <div class="actions">${c.s === "am" || c.s === "pm" ? `<button class="btn" data-x="swap" title="跟另一個人對調這天的班別和門市（用目前已存的班）">↔ 跟別人互換</button>` : ""}<span class="spacer"></span><button class="btn" data-x="cancel">取消</button><button class="btn primary" data-x="save">儲存</button></div>`;
   };
   const m = openModal("", "");
   draw();
   m.onclick = async ev => {
     if (ev.target.id === "ceX") { keepNotes(); x2on = ev.target.checked; draw(); return; }
     const b = ev.target.closest("button"); if (!b) return;
+    if (b.dataset.x === "swap") { swapMode = true; draw(); return; }
+    if (b.dataset.x === "back") { swapMode = false; draw(); return; }
+    if (b.dataset.sw) {
+      const o = empBy(b.dataset.sw), mine = get(ds, eid), theirs = get(ds, o.id);
+      if (!o || mine?.tr || theirs?.tr) return;
+      const w = [...swapWarn(o, mine), ...swapWarn(e, theirs)];
+      if (w.length && !confirm(`互換 ${e.name} ↔ ${o.name}（${dLabel(ds)}）\n\n注意：\n${w.join("\n")}\n\n還是要換嗎？`)) return;
+      if (await ctx.set({ [ds + "_" + eid]: theirs || null, [ds + "_" + o.id]: mine || null })) { closeModal(); toast(`已互換 ${e.name} ↔ ${o.name}`); }
+      return;
+    }
     if (b.dataset.s !== undefined) { keepNotes(); if ((s === "am" || s === "pm") && (b.dataset.s === "am" || b.dataset.s === "pm") && b.dataset.s !== s) sel2 = new Set(); s = b.dataset.s; draw(); return; }
     if (b.dataset.st) { keepNotes(); sel.has(b.dataset.st) ? sel.delete(b.dataset.st) : sel.add(b.dataset.st); draw(); return; }
     if (b.dataset.st2) { keepNotes(); sel2.has(b.dataset.st2) ? sel2.delete(b.dataset.st2) : sel2.add(b.dataset.st2); draw(); return; }
@@ -1374,14 +1429,14 @@ function openCellEditor(eid, ds) {
     if (b.dataset.x === "save") {
       const note = (m.querySelector("#ceNote")?.value || "").trim();
       if (s === "tr" && !tr) return toast("請選帶班人員");
-      const tc = s === "tr" ? cell(ds, tr) : null;
+      const tc = s === "tr" ? get(ds, tr) : null;
       const v = !s ? null : s === "off" ? { s: "off", st: [] } : s === "tr" ? { s: tc.s, st: [...(tc.st || [])], tr, ...(note ? { n: note } : {}) } : { s, st: [...sel], ...(note ? { n: note } : {}) };
       if ((s === "am" || s === "pm") && x2on) {
         if (!sel2.size) return toast(`雙班請選${SHIFT[s === "am" ? "pm" : "am"]}要跑的門市，或取消勾選`);
         const n2 = (m.querySelector("#ceNote2")?.value || "").trim();
         v.x = { s: s === "am" ? "pm" : "am", st: [...sel2], ...(n2 ? { n: n2 } : {}) };
       }
-      if (await writeCell(ds, eid, v)) closeModal();
+      if (await ctx.set({ [ds + "_" + eid]: v })) closeModal();
     }
   };
 }
