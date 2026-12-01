@@ -439,3 +439,11 @@ td.rwarn{color:#b45309;font-size:12px;min-width:120px}
 .sch-st small{margin-left:5px;font-size:12px;color:#0369a1;font-weight:700}
 
 .sg.dense td.c .dl{margin-bottom:2px}
+
+/* 員工自己畫休：紅底「畫休」＝休假；上緣色條＝只能早／晚班。灰底「休」＝我們排的，空白＝還沒排 */
+.sg td.c.lv-off{background:#fecaca;box-shadow:inset 5px 0 0 #dc2626}
+.sg td.c.lv-off:hover{background:#fca5a5}
+.sg td.c.lv-off .offt{display:block;padding-top:8px;color:#b91c1c;font-size:15px;font-weight:700}
+.sg.dense td.c.lv-off .offt{padding-top:2px;font-size:13px}
+.sg td.c.lv-am{background-image:linear-gradient(#2563eb,#2563eb);background-size:100% 4px;background-repeat:no-repeat}
+.sg td.c.lv-pm{background-image:linear-gradient(#7c3aed,#7c3aed);background-size:100% 4px;background-repeat:no-repeat}
