@@ -6,7 +6,7 @@ import { createStore } from "./store.js?v=5";
    - 主要門市、門市都由使用者自己輸入；頂部選單一次選一間主要門市
    - 班表格子：cells["yyyymmdd_員工id"] = { s: "am"|"pm"|"off", st: [門市id…], n: "備註" }
    ===================================================================== */
-const APP_VER = "v73";
+const APP_VER = "v74";
 const SHIFT = { am: "早班", pm: "晚班" };
 const SH1 = { am: "早", pm: "晚", any: "早晚" };
 const WD = ["日", "一", "二", "三", "四", "五", "六"];
@@ -149,6 +149,8 @@ const AV = { off: "休", am: "早", pm: "晚", any: "皆" };
 const avOf = (ds, eid) => S.leaves[ymOf(ds)]?.[eid]?.days?.[ds] || null;
 const avBad = (av, sh) => av === "off" || (av === "am" && sh === "pm") || (av === "pm" && sh === "am");
 const avTag = av => av ? `<span class="av av-${av}" title="${AVL[av]}">${AV[av]}</span>` : "";
+// 員工自己畫的休假：格子整格紅底＋大字「畫休」（跟我們排的灰色「休」、還沒排的空白分開）
+const OFFLV = `<span class="offt offlv">畫休</span>`;
 // 距離（公里）
 const hasXY = s => s && isFinite(s.lat) && isFinite(s.lng) && s.lat !== null && s.lng !== null && s.lat !== "";
 function km(a, b) {
@@ -385,8 +387,8 @@ const SHICON = { am: "☀️ 早班", pm: "🌙 晚班" };
 const routeCode = p => { const ids = (p.st || []).filter(id => !(p.sp || []).includes(id)); return ids.length ? allRoutes("wd_" + p.s).find(r => r.st.length === ids.length && r.st.every(id => ids.includes(id)))?.code || "" : ""; };
 const fmt1 = h => (Math.round(h * 10) / 10).toFixed(1);
 function cellDense(c, av, hs, ds, src, eid, hs2) {
-  if (!c) return avTag(av);
-  if (c.s === "off") return avTag(av) + `<span class="offt">休</span>`;
+  if (!c) return av === "off" ? OFFLV : avTag(av);
+  if (c.s === "off") return av === "off" ? OFFLV : avTag(av) + `<span class="offt">休</span>`;
   const part = (p, h) => {
     if (p.tr) {
       const tc = src && ds ? onSh(src(ds, p.tr), p.s) : null, ids = tc ? tc.st || [] : p.st || [];
@@ -405,10 +407,10 @@ function cellDense(c, av, hs, ds, src, eid, hs2) {
 }
 function cellInner(c, av, hs, ds, src, eid, hs2) {
   if (S.dense) return cellDense(c, av, hs, ds, src, eid, hs2);
-  if (!c) return avTag(av);
+  if (!c) return av === "off" ? OFFLV : avTag(av);
   const x = xOf(c);
   if (x) { const { x: _, ...a } = c; return cellInner(a, av, hs, ds, src, eid) + `<div class="dbl">${cellInner(x, null, hs2, ds, src, eid)}</div>`; }
-  if (c.s === "off") return avTag(av) + `<span class="offt">休</span>`;
+  if (c.s === "off") return av === "off" ? OFFLV : avTag(av) + `<span class="offt">休</span>`;
   // 實習：跟帶班人員同一班，門市照帶班人員當天的班（不算人力、不分時數）
   if (c.tr) {
     const t = empBy(c.tr), tc = src && ds ? onSh(src(ds, c.tr), c.s) : null, ok = !!tc;
@@ -446,7 +448,7 @@ function personRows1(list, days, src, changed) {
       const bad = av && c && c.s !== "off" && (avBad(av, c.s) || (x2 && avBad(av, x2.s)));
       const ch = changed && changed(d.ds, e.id), h = cellHrs(c, d.ds, cov, src), h2 = cellHrs(x2, d.ds, cov, src);
       hrs += [...h, ...h2].reduce((a, x) => a + x, 0);
-      return `<td class="c ${c?.s ? "s-" + c.s : ""} ${x2 ? "s-dbl" : ""} ${bad ? "avbad" : ""} ${ch ? "chg" : ""} ${d.we ? "we" : ""}" ${isAdmin() && (src === cell || changed) ? `data-act="editCell" data-e="${e.id}" data-ds="${d.ds}"${src === cell ? "" : ' data-pv="1"'}` : ""} title="${esc(e.name + " " + dLabel(d.ds) + (av ? "\n" + AVL[av] : ""))}">${cellInner(c, av, h, d.ds, src, e.id, h2)}</td>`;
+      return `<td class="c ${c?.s ? "s-" + c.s : ""} ${x2 ? "s-dbl" : ""} ${bad ? "avbad" : ""} ${av === "off" ? (on ? "" : "lv-off") : av ? "lv-" + av : ""} ${ch ? "chg" : ""} ${d.we ? "we" : ""}" ${isAdmin() && (src === cell || changed) ? `data-act="editCell" data-e="${e.id}" data-ds="${d.ds}"${src === cell ? "" : ' data-pv="1"'}` : ""} title="${esc(e.name + " " + dLabel(d.ds) + (av ? "\n" + AVL[av] : ""))}">${cellInner(c, av, h, d.ds, src, e.id, h2)}</td>`;
     }).join("");
     // 提醒：超過每週天數上限、連續上班太久、晚班隔天接早班（只是標示，不會擋）
     const warn = [], wkOver = Object.values(wk).filter(n => n > weekCap(e)).length;
@@ -481,7 +483,7 @@ function gridHtml() {
     ${missRow(days, cell)}</thead>
     <tbody>${personRows(list, days, cell) || `<tr><td class="sticky" style="padding:20px" colspan="${days.length + 2}">這間主要門市還沒有人員，請到「人員」新增或從 Apollo 匯入。</td></tr>`}</tbody>
   </table></div>
-  <div class="legend" style="margin-top:8px"><span><i style="background:#e0f2fe;border-left:4px solid #0284c7"></i>☀️ 早班</span><span><i style="background:#ede9fe;border-left:4px solid #7c3aed"></i>🌙 晚班</span><span><i style="background:#f4f5f7"></i>休</span><span>右上角小標＝員工畫休</span><span>店名旁的數字＝這家店這班的在店時數（營運指標「僅在店」÷ 2；同一家店排 2 人就平分）</span><span style="color:#b45309">⚠ 合計欄＝超過每週／連續上限，或晚班隔天接早班</span>${isAdmin() ? "<span>點格子可以修改</span>" : ""}</div>`;
+  <div class="legend" style="margin-top:8px"><span><i style="background:#e0f2fe;border-left:4px solid #0284c7"></i>☀️ 早班</span><span><i style="background:#ede9fe;border-left:4px solid #7c3aed"></i>🌙 晚班</span><span><i style="background:#fecaca;border-left:4px solid #dc2626"></i><b style="color:#b91c1c">畫休</b>＝員工自己畫的休假（要調整前先確認）</span><span><i style="background:#f3f4f6"></i>休＝我們排的／自動排的休</span><span><i style="background:#fff;border:1px solid #d1d5db"></i>空白＝還沒排</span><span>格子上緣藍／紫色條＝員工畫休只能早班／晚班</span><span>店名旁的數字＝這家店這班的在店時數（營運指標「僅在店」÷ 2；同一家店排 2 人就平分）</span><span style="color:#b45309">⚠ 合計欄＝超過每週／連續上限，或晚班隔天接早班</span>${isAdmin() ? "<span>點格子可以修改</span>" : ""}</div>`;
 }
 function monthNav(y, m) {
   return `<div class="row toolbar" style="margin-bottom:10px">
