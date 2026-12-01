@@ -6,7 +6,7 @@ import { createStore } from "./store.js?v=5";
    - 主要門市、門市都由使用者自己輸入；頂部選單一次選一間主要門市
    - 班表格子：cells["yyyymmdd_員工id"] = { s: "am"|"pm"|"off", st: [門市id…], n: "備註" }
    ===================================================================== */
-const APP_VER = "v72";
+const APP_VER = "v73";
 const SHIFT = { am: "早班", pm: "晚班" };
 const SH1 = { am: "早", pm: "晚", any: "早晚" };
 const WD = ["日", "一", "二", "三", "四", "五", "六"];
@@ -83,6 +83,12 @@ const shHrs = s => { if (!s) return 0; const w = +(s.load ?? s.loadAm); return w
 // NDD 寄件：門市頁手動勾選為準；沒勾過的店才看 NDD 打包數 > 0
 const isNdd = s => !!s && (typeof s.ndd === "boolean" ? s.ndd : +s.nddCnt > 0);
 const fmtH = h => (Math.round(h * 100) / 100).toFixed(2);
+// 門市「時效性」＝隔日到貨（NDD）打包量：有打 NDD 打包數就用打包數，只勾了 NDD 寄件沒填數字算 1
+const nddOf = s => !s || !isNdd(s) ? 0 : (+s.nddCnt > 0 ? +s.nddCnt : 1);
+// 人員最晚到店時間 "HH:mm" → 分鐘（沒填＝null）
+const latestMin = e => { const m = /^(\d{1,2}):(\d{2})$/.exec(e?.latest || ""); return m ? (+m[1]) * 60 + (+m[2]) : null; };
+// 自動排班：人員到店時間 × 路線時效性的配對權重（愈大愈偏好；公平性、連續性等其他分數照舊）
+const LATE_W = 8;
 const FLAGS = [["hd", "HD"], ["pick", "純取件"], ["ndd", "NDD寄件"], ["fbs", "FBS寄件"], ["rearr", "重新分配"], ["sup", "接受支援"]];
 // 每人每班最多跑幾間（可在「4. 路線」改；早班預設 3、晚班預設 2）
 const maxOf = sh => sh === "pm" ? (+rules().maxPm > 0 ? +rules().maxPm : 2) : (+rules().maxAm > 0 ? +rules().maxAm : 3);
@@ -619,6 +625,9 @@ function autoPlanHub(HUB, plan, opt = {}) {
   const helpers = emps().filter(e => e.active !== false && !e.trainee && !members.includes(e) && (opt.cross ? eHubs(e).length > 0 : (e.stores || []).some(id => hubStores.some(s => s.id === id))));
   const people = [...members, ...helpers];
   const isHelper = new Set(helpers.map(e => e.id));
+  // 最晚到店時間範圍（要有 2 種以上不同時間才有偏好可言）：1＝最早、0＝最晚，沒填＝0.5（中性）
+  const lts = people.map(latestMin).filter(v => v != null), ltMin = Math.min(...lts), ltMax = Math.max(...lts);
+  const earlyOf = e => { const t = latestMin(e); return t == null || ltMax <= ltMin ? 0.5 : (ltMax - t) / (ltMax - ltMin); };
   const notes = [];
   const get = (ds, eid) => plan[ds + "_" + eid] !== undefined ? plan[ds + "_" + eid] : cell(ds, eid);
   const working = c => c && c.s && c.s !== "off";
@@ -680,6 +689,9 @@ function autoPlanHub(HUB, plan, opt = {}) {
       const left = pool.reduce((n, e) => n + Math.max(0, weekCap(e) - daysInWeek(e.id, ds)) * wt(e), 0);
       const quota = Math.max(1, Math.ceil(left / daysLeft - 1e-9));
       let slotsLeft = opt.cross ? Infinity : quota;
+      // 路線時效性：這條路線所有店的 NDD 打包量加總，在今天這班的路線中正規化成 0～1
+      const ndOf = r => r.ids.reduce((a, id) => a + nddOf(storeBy(id)), 0), nds = routes.map(ndOf), ndLo = Math.min(...nds), ndHi = Math.max(...nds);
+      const sensOf = r => ndHi > ndLo ? (ndOf(r) - ndLo) / (ndHi - ndLo) : 0.5;
       for (const rt of routes) for (let k = 0; k < rt.n; k++) {
         if (slotsLeft <= 0) break;
         const ids = rt.ids;
@@ -692,7 +704,7 @@ function autoPlanHub(HUB, plan, opt = {}) {
           // 軟性避開「晚班隔天接早班」（休息間隔太短）：前一天晚班→今天早班、或明天已排早班→今天晚班，各扣分（不是硬限制，人手不夠時還是會排）
           const prev = get(addDays(ds, -1), e.id), next = get(addDays(ds, 1), e.id);
           const tight = (sh === "am" && prev?.s === "pm") || (sh === "pm" && next?.s === "am");
-          const score = -10 * daysInWeek(e.id, ds) + 4 * ids.filter(id => last.includes(id)).length + (e.shift === sh ? 3 : 0) - (isHelper.has(e.id) ? 6 : 0) - 0.5 * streak(e.id, ds) - (tight ? 12 : 0) + Math.random() * 0.1;
+          const score = -10 * daysInWeek(e.id, ds) + 4 * ids.filter(id => last.includes(id)).length + (e.shift === sh ? 3 : 0) - (isHelper.has(e.id) ? 6 : 0) - 0.5 * streak(e.id, ds) - (tight ? 12 : 0) + LATE_W * 4 * (sensOf(rt) - 0.5) * (earlyOf(e) - 0.5) + Math.random() * 0.1;
           if (score > bs) { bs = score; best = e; }
         }
         if (!best) continue;
@@ -731,6 +743,7 @@ function peopleHtml() {
     <td><button class="btn small hubsbtn ${eHubs(e).length ? "" : "warnbox"}" data-act="eHubs" data-id="${e.id}">${esc(hubNames(e) || "未設定")}</button></td>
     <td><select data-ch="eShift" data-id="${e.id}">${[["any", "早晚都可"], ["am", "只上早班"], ["pm", "只上晚班"]].map(([k, v]) => `<option value="${k}" ${(e.shift || "any") === k ? "selected" : ""}>${v}</option>`).join("")}</select></td>
     <td><input type="number" min="1" max="7" value="${e.maxDays || ""}" placeholder="${weekCap()}" data-ch="eMax" data-id="${e.id}" style="width:56px"></td>
+    <td><input type="time" value="${esc(e.latest || "")}" data-ch="eLatest" data-id="${e.id}" style="width:104px" title="這個人最晚幾點到店；沒填＝不限。自動排班會讓較早到店的人優先排隔日到貨（NDD）打包多的門市，較晚到店的人排時效沒那麼緊的門市"></td>
     <td><button class="btn small" data-act="eStores" data-id="${e.id}">${(e.stores || []).length ? `${e.stores.length} 家` : "不限"}</button></td>
     <td><input type="checkbox" data-ch="eTr" data-id="${e.id}" ${e.trainee ? "checked" : ""} title="實習人員：自動排班不排，主管在班表點格子安排跟誰實習"></td>
     <td><input type="checkbox" data-ch="eAct" data-id="${e.id}" ${e.active !== false ? "checked" : ""}></td>
@@ -747,8 +760,8 @@ function peopleHtml() {
       <button class="btn small danger" data-act="empClear">清空全部人員…</button>
       <label class="small"><input type="checkbox" data-ch="showAll" ${S.showAllEmps ? "checked" : ""}> 顯示全區域人員（${act.length} 人）</label>
     </div>
-    <div class="scrollx"><table class="list emp"><tr><th>姓名</th><th>工號</th><th>主要門市</th><th>班別</th><th>每週最多天</th><th>可去門市</th><th>實習</th><th>啟用</th><th></th></tr>${rows || `<tr><td colspan="9" class="muted" style="padding:16px">還沒有人員</td></tr>`}</table></div>
-    <p class="muted small">「主要門市」可以選不只一間，這個人會出現在每一間的排班裡。離職的人取消「啟用」就好，歷史班表會保留。「可去門市」不限＝主要門市底下每一家都可以排。<b>實習</b>打勾的人自動排班不會排，主管在「7. 班表」點他的格子選「實習」，指定跟誰（帶班人員）；班表上新人會看到「實習・跟 某某」，帶班人員會看到「帶 某某」。新人、帶班人員要看班表的話，把 Email 加到「設定 → 權限」的檢視者。</p></div>`;
+    <div class="scrollx"><table class="list emp"><tr><th>姓名</th><th>工號</th><th>主要門市</th><th>班別</th><th>每週最多天</th><th>最晚到店</th><th>可去門市</th><th>實習</th><th>啟用</th><th></th></tr>${rows || `<tr><td colspan="10" class="muted" style="padding:16px">還沒有人員</td></tr>`}</table></div>
+    <p class="muted small">「主要門市」可以選不只一間，這個人會出現在每一間的排班裡。<b>最晚到店</b>填這個人最晚幾點能到店（沒填＝不限）：自動排班時，較早到店的人會優先排隔日到貨（NDD）打包量大的門市，較晚到店的人排時效沒那麼緊的門市；這是偏好、不是硬性規定，人手不夠或和每週天數、畫休等條件衝突時以那些為準。離職的人取消「啟用」就好，歷史班表會保留。「可去門市」不限＝主要門市底下每一家都可以排。<b>實習</b>打勾的人自動排班不會排，主管在「7. 班表」點他的格子選「實習」，指定跟誰（帶班人員）；班表上新人會看到「實習・跟 某某」，帶班人員會看到「帶 某某」。新人、帶班人員要看班表的話，把 Email 加到「設定 → 權限」的檢視者。</p></div>`;
 }
 
 /* ---------- 可支援門市（人員 × 門市） ---------- */
@@ -1272,6 +1285,7 @@ const CH = {
   eCode: t => patchEmp(t.dataset.id, { code: t.value.trim().toUpperCase() }),
   eShift: t => patchEmp(t.dataset.id, { shift: t.value }),
   eMax: t => patchEmp(t.dataset.id, { maxDays: t.value === "" ? null : +t.value }),
+  eLatest: t => patchEmp(t.dataset.id, { latest: /^\d{1,2}:\d{2}$/.test(t.value) ? t.value : null }),
   eAct: t => patchEmp(t.dataset.id, { active: t.checked }),
   eTr: t => patchEmp(t.dataset.id, { trainee: t.checked }),
   lvYm: t => { if (t.value) { S.leaveYm = t.value; render(); } },
