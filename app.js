@@ -6,7 +6,7 @@ import { createStore } from "./store.js?v=5";
    - 主要門市、門市都由使用者自己輸入；頂部選單一次選一間主要門市
    - 班表格子：cells["yyyymmdd_員工id"] = { s: "am"|"pm"|"off", st: [門市id…], n: "備註" }
    ===================================================================== */
-const APP_VER = "v74";
+const APP_VER = "v75";
 const SHIFT = { am: "早班", pm: "晚班" };
 const SH1 = { am: "早", pm: "晚", any: "早晚" };
 const WD = ["日", "一", "二", "三", "四", "五", "六"];
@@ -89,6 +89,17 @@ const nddOf = s => !s || !isNdd(s) ? 0 : (+s.nddCnt > 0 ? +s.nddCnt : 1);
 const latestMin = e => { const m = /^(\d{1,2}):(\d{2})$/.exec(e?.latest || ""); return m ? (+m[1]) * 60 + (+m[2]) : null; };
 // 自動排班：人員到店時間 × 路線時效性的配對權重（愈大愈偏好；公平性、連續性等其他分數照舊）
 const LATE_W = 8;
+// 人員評等（主管在「人員」設定）：A＝可勝任工作量較高的門市、B＝普通（沒設＝B）、C＝新進人員
+// 自動排班：工作量高的路線優先給 A、工作量低的優先給 C（偏好，權重同最晚到店）；C 級同一家店一週（週一～週日）最多 C_STORE_CAP 天（避免門市指標異常）；先守這條排，還是漏排才放寬（寧可超過也不要漏排），超過的列在預覽說明給主管檢視
+const GRADES = ["A", "B", "C"], GRADE_V = { A: 1, B: 0.5, C: 0 }, GRADE_W = 8, C_STORE_CAP = 3;
+const gradeOf = e => GRADES.includes(e?.grade) ? e.grade : "B";
+// 這個人這一週（不含 ds 當天）已經排在這家店幾天；get(ds, eid) 回傳那格
+const storeDaysInWeek = (get, eid, ds, sid) => { const w = mondayOf(ds); let k = 0; for (let i = 0; i < 7; i++) { const d = addDays(w, i); const c = get(d, eid); if (d !== ds && c && c.s && c.s !== "off" && allSt(c).includes(sid)) k++; } return k; };
+// C 級人員排這些店會超過「同一家店一週 3 天」的店（回傳門市 id；不是 C 級＝空）
+// 自動排班預覽用：這段期間裡 C 級人員同一家店一週超過上限的清單（文字陣列）
+const cOverList = (get, days) => { const out = []; for (const e of emps().filter(e => e.active !== false && !e.trainee && gradeOf(e) === "C")) for (const w of [...new Set(days.map(mondayOf))]) { const n = {}; for (let i = 0; i < 7; i++) { const c = get(addDays(w, i), e.id); if (c && c.s && c.s !== "off") for (const id of new Set(allSt(c))) n[id] = (n[id] || 0) + 1; } for (const [id, k] of Object.entries(n)) if (k > C_STORE_CAP) out.push(`${e.name} ${+w.slice(4, 6)}/${+w.slice(6)}週 ${sName(id)} ${k}天`); } return out; };
+const cOverNote = l => `C 級（新進）人員為了不漏排，同一家店一週超過 ${C_STORE_CAP} 天（請檢視，可在班表手動調整）：` + l.slice(0, 10).join("、") + (l.length > 10 ? ` …共 ${l.length} 筆` : "");
+const cOver = (get, e, ds, ids) => gradeOf(e) !== "C" ? [] : [...new Set(ids)].filter(id => storeDaysInWeek(get, e.id, ds, id) >= C_STORE_CAP);
 const FLAGS = [["hd", "HD"], ["pick", "純取件"], ["ndd", "NDD寄件"], ["fbs", "FBS寄件"], ["rearr", "重新分配"], ["sup", "接受支援"]];
 // 每人每班最多跑幾間（可在「4. 路線」改；早班預設 3、晚班預設 2）
 const maxOf = sh => sh === "pm" ? (+rules().maxPm > 0 ? +rules().maxPm : 2) : (+rules().maxAm > 0 ? +rules().maxAm : 3);
@@ -435,12 +446,12 @@ function personRows1(list, days, src, changed) {
   const memo = {}, cov = (ds, sh) => memo[ds + sh] ||= coverage(ds, sh, src);
   return list.map(e => {
     let work = 0, cnt = 0, run = 0, maxRun = 0, tightN = 0, prevS = null, hrs = 0;
-    const wk = {};
+    const wk = {}, wkSt = {}, isC = gradeOf(e) === "C";
     const tds = days.map(d => {
       const c = src(d.ds, e.id), av = avOf(d.ds, e.id);
       const on = c && c.s && c.s !== "off";
       run = on ? run + 1 : 0; maxRun = Math.max(maxRun, run);
-      if (on) { const w = mondayOf(d.ds); wk[w] = (wk[w] || 0) + 1; }
+      if (on) { const w = mondayOf(d.ds); wk[w] = (wk[w] || 0) + 1; if (isC) for (const id of new Set(allSt(c))) wkSt[w + "|" + id] = (wkSt[w + "|" + id] || 0) + 1; }
       const x2 = xOf(c);
       if (on && (c.s === "am" || x2?.s === "am") && prevS === "pm") tightN++;
       prevS = on ? (x2?.s === "pm" ? "pm" : c.s) : null;
@@ -455,6 +466,8 @@ function personRows1(list, days, src, changed) {
     if (wkOver) warn.push(`${wkOver} 週超過每週 ${weekCap(e)} 天`);
     if (maxRun > consecCap()) warn.push(`連續上班 ${maxRun} 天（上限 ${consecCap()}）`);
     if (tightN) warn.push(`${tightN} 次晚班隔天接早班`);
+    const cBad = [...new Set(Object.entries(wkSt).filter(([, n]) => n > C_STORE_CAP).map(([k]) => sName(k.split("|")[1])))];
+    if (cBad.length) warn.push(`C 級（新進）同一家店一週超過 ${C_STORE_CAP} 天：${cBad.join("、")}`);
     return `<tr><td class="sticky">${esc(e.name)}${S.hub === ALL || !eHubs(e).includes(S.hub) ? `${S.dense ? "<br>" : " "}<span class="muted small">(${esc(hubNames(e) || "未設定主要門市")})</span>` : ""}${e.active === false ? ' <span class="muted small">(停用)</span>' : ""}</td>${tds}<td class="tot ${warn.length ? "over" : ""}" ${warn.length ? `title="${esc(e.name + "：" + warn.join("；"))}"` : ""}>${work}天${warn.length ? " ⚠" : ""}<br><span class="small">${cnt}店次</span>${hrs ? `<br><span class="small">在店 ${fmtH(hrs)} 小時</span>` : ""}</td></tr>`;
   }).join("");
 }
@@ -588,7 +601,7 @@ function buildRoutes(list, sh, people) {
 const autoMode = () => S.autoMode || ls.get("zq2-automode") || "keepOff";
 // 全部門市：一間一間排，共用同一份 plan（前一間排走的人，後面就不會重複排）
 function autoPlan() {
-  if (S.hub !== ALL) return autoPlanHub(S.hub, {});
+  if (S.hub !== ALL) { const r = autoPlanHub(S.hub, {}, { allowC: true }), l = cOverList((ds, eid) => r.cells[ds + "_" + eid] !== undefined ? r.cells[ds + "_" + eid] : cell(ds, eid), range(S.autoStart, S.autoDays).map(d => d.ds)); if (l.length) r.notes.push(cOverNote(l)); return r; }
   const plan = {}, notes = [];
   // 第 1 輪：每間主要門市用自己的人（和勾了可支援門市的人）排
   for (const h of hubs()) { const r = autoPlanHub(h.id, plan, { noOff: true }); r.notes.forEach(x => notes.push(`${h.name}：${x}`)); }
@@ -596,6 +609,8 @@ function autoPlan() {
   if (S.autoCross !== false) for (const h of hubs()) autoPlanHub(h.id, plan, { noOff: true, cross: true });
   // 第 3 輪：還有漏排，連「只上早班／只上晚班」的人當天沒排班的也可以排到另一班（畫休、每週天數照守）
   if (S.autoCross !== false && S.autoAnySh !== false) for (const h of hubs()) autoPlanHub(h.id, plan, { noOff: true, cross: true, anyShift: true });
+  // 第 4 輪：還是漏排，才放寬「C 級同一家店一週最多 3 天」（寧可超過也不要漏排）
+  for (const h of hubs()) autoPlanHub(h.id, plan, S.autoCross !== false ? { noOff: true, cross: true, anyShift: S.autoAnySh !== false, allowC: true } : { noOff: true, keep: true, allowC: true });
   const days = range(S.autoStart, S.autoDays).map(d => d.ds);
   // 漏排原因：當天這一班還有沒有人可以排（給主管看是人不夠，還是條件太嚴）
   const get = (ds, eid) => plan[ds + "_" + eid] !== undefined ? plan[ds + "_" + eid] : cell(ds, eid);
@@ -611,6 +626,7 @@ function autoPlan() {
     short.push(`${+ds.slice(4, 6)}/${+ds.slice(6)}${SH1[sh]}漏${miss}（指休${off}、畫休${lv}、已滿每週天數${cap}、還可排${free}）`);
   }
   if (short.length) notes.push("漏排原因：" + short.slice(0, 8).join("、") + (short.length > 8 ? ` …共 ${short.length} 班` : ""));
+  { const l = cOverList(get, days); if (l.length) notes.push(cOverNote(l)); }
   // 最後：沒排到班的人標「休」
   for (const e of emps().filter(e => e.active !== false && !e.trainee && eHubs(e).length)) for (const ds of days) {
     const k = ds + "_" + e.id, c = plan[k] !== undefined ? plan[k] : cell(ds, e.id);
@@ -619,7 +635,7 @@ function autoPlan() {
   return { hub: ALL, start: S.autoStart, days: S.autoDays, cells: plan, notes };
 }
 function autoPlanHub(HUB, plan, opt = {}) {
-  const r = rules(), start = S.autoStart, n = S.autoDays, mode = autoMode(), keep = mode === "fill" || !!opt.cross;
+  const r = rules(), start = S.autoStart, n = S.autoDays, mode = autoMode(), keep = mode === "fill" || !!opt.cross || !!opt.keep;
   const days = range(start, n).map(d => d.ds);
   const hubStores = storesOf(HUB);
   const members = empsOf(HUB).filter(e => e.active !== false && !e.trainee);
@@ -669,7 +685,7 @@ function autoPlanHub(HUB, plan, opt = {}) {
       const target = Math.max(1, Math.min(cand.length, Math.round(slots)));
       // 有設定路線就照路線（重的先排）；不在任何路線裡的店，照距離另外分組
       // 沒有設定路線時，照門市資料當場自動分組（不會存起來）
-      const rts0 = routesFor(ds, sh, HUB), rts = fixHdRoutes(rts0.length ? rts0 : genRoutes(HUB, sh), sh), toR = l => ({ ids: l.map(s => s.id), n: 1, h: l.reduce((a, s) => a + shHrs(s), 0) });
+      const rts0 = routesFor(ds, sh, HUB), rts = fixHdRoutes(rts0.length ? rts0 : genRoutes(HUB, sh), sh), toR = l => ({ ids: l.map(s => s.id), n: 1, n0: 1, h: l.reduce((a, s) => a + shHrs(s), 0) });
       let routes;
       if (rts.length) {
         // 路線可以帶到別間主要門市的店（例：文衡＋民樂）；別間主要門市路線已經包含的店，這裡不另外排
@@ -678,7 +694,7 @@ function autoPlanHub(HUB, plan, opt = {}) {
         routes = rts.map(rt => {
           const ids = rt.st.filter(id => storeBy(id) && needs(storeBy(id)) && !cov[id]);
           const had = Math.max(0, ...rt.st.map(id => (cov[id] || []).length));
-          return { ids, sp: (rt.sup || []).filter(id => storeBy(id) && needs(storeBy(id)) && !rt.st.includes(id)), n: Math.max(1, (+rt.n || 1) - had), h: rtHrs(rt), hub: routeHub(rt) };
+          return { ids, sp: (rt.sup || []).filter(id => storeBy(id) && needs(storeBy(id)) && !rt.st.includes(id)), n: Math.max(1, (+rt.n || 1) - had), n0: Math.max(1, +rt.n || 1), h: rtHrs(rt), hub: routeHub(rt) };
         }).filter(r => r.ids.length);
         let rest = need.filter(s => !inRt.has(s.id));
         // 晚班 HD 店一間一個人
@@ -694,6 +710,9 @@ function autoPlanHub(HUB, plan, opt = {}) {
       // 路線時效性：這條路線所有店的 NDD 打包量加總，在今天這班的路線中正規化成 0～1
       const ndOf = r => r.ids.reduce((a, id) => a + nddOf(storeBy(id)), 0), nds = routes.map(ndOf), ndLo = Math.min(...nds), ndHi = Math.max(...nds);
       const sensOf = r => ndHi > ndLo ? (ndOf(r) - ndLo) / (ndHi - ndLo) : 0.5;
+      // 路線工作量：每人要負擔的在店時數，在今天這班的路線中正規化成 0～1（配人員評等用）
+      const ldOf = r => r.h / (r.n0 || 1), lds = routes.map(ldOf), ldLo = Math.min(...lds), ldHi = Math.max(...lds);
+      const heavyOf = r => ldHi > ldLo ? (ldOf(r) - ldLo) / (ldHi - ldLo) : 0.5;
       for (const rt of routes) for (let k = 0; k < rt.n; k++) {
         if (slotsLeft <= 0) break;
         const ids = rt.ids;
@@ -702,11 +721,14 @@ function autoPlanHub(HUB, plan, opt = {}) {
           if (used.has(e.id)) continue;
           // 照路線排時：本區的人（沒另外勾可支援門市）可以跑這條路線的所有店
           if (!opt.cross && !ids.every(id => canGo(e, id)) && !(rt.hub && !(e.stores || []).length && eHubs(e).includes(rt.hub))) continue;
+          // C 級（新進）：同一家店一週最多 3 天；allowC（最後補漏排）才放寬，而且有別人能排就先排別人
+          const co = cOver(get, e, ds, [...ids, ...(rt.sp || [])]).length;
+          if (co && !opt.allowC) continue;
           const last = lastStores(e.id, ds, sh);
           // 軟性避開「晚班隔天接早班」（休息間隔太短）：前一天晚班→今天早班、或明天已排早班→今天晚班，各扣分（不是硬限制，人手不夠時還是會排）
           const prev = get(addDays(ds, -1), e.id), next = get(addDays(ds, 1), e.id);
           const tight = (sh === "am" && prev?.s === "pm") || (sh === "pm" && next?.s === "am");
-          const score = -10 * daysInWeek(e.id, ds) + 4 * ids.filter(id => last.includes(id)).length + (e.shift === sh ? 3 : 0) - (isHelper.has(e.id) ? 6 : 0) - 0.5 * streak(e.id, ds) - (tight ? 12 : 0) + LATE_W * 4 * (sensOf(rt) - 0.5) * (earlyOf(e) - 0.5) + Math.random() * 0.1;
+          const score = -10 * daysInWeek(e.id, ds) + 4 * ids.filter(id => last.includes(id)).length + (e.shift === sh ? 3 : 0) - (isHelper.has(e.id) ? 6 : 0) - 0.5 * streak(e.id, ds) - (tight ? 12 : 0) + LATE_W * 4 * (sensOf(rt) - 0.5) * (earlyOf(e) - 0.5) + GRADE_W * 4 * (heavyOf(rt) - 0.5) * (GRADE_V[gradeOf(e)] - 0.5) - (co ? 1000 : 0) + Math.random() * 0.1;
           if (score > bs) { bs = score; best = e; }
         }
         if (!best) continue;
@@ -744,6 +766,7 @@ function peopleHtml() {
     <td><input type="text" value="${esc(e.code || "")}" data-ch="eCode" data-id="${e.id}" placeholder="工號" style="width:100px"></td>
     <td><button class="btn small hubsbtn ${eHubs(e).length ? "" : "warnbox"}" data-act="eHubs" data-id="${e.id}">${esc(hubNames(e) || "未設定")}</button></td>
     <td><select data-ch="eShift" data-id="${e.id}">${[["any", "早晚都可"], ["am", "只上早班"], ["pm", "只上晚班"]].map(([k, v]) => `<option value="${k}" ${(e.shift || "any") === k ? "selected" : ""}>${v}</option>`).join("")}</select></td>
+    <td><select data-ch="eGrade" data-id="${e.id}" title="A＝可勝任工作量較高的門市；B＝普通；C＝新進人員（同一家店一週最多 ${C_STORE_CAP} 天）">${GRADES.map(g => `<option ${gradeOf(e) === g ? "selected" : ""}>${g}</option>`).join("")}</select></td>
     <td><input type="number" min="1" max="7" value="${e.maxDays || ""}" placeholder="${weekCap()}" data-ch="eMax" data-id="${e.id}" style="width:56px"></td>
     <td><input type="time" value="${esc(e.latest || "")}" data-ch="eLatest" data-id="${e.id}" style="width:104px" title="這個人最晚幾點到店；沒填＝不限。自動排班會讓較早到店的人優先排隔日到貨（NDD）打包多的門市，較晚到店的人排時效沒那麼緊的門市"></td>
     <td><button class="btn small" data-act="eStores" data-id="${e.id}">${(e.stores || []).length ? `${e.stores.length} 家` : "不限"}</button></td>
@@ -762,8 +785,8 @@ function peopleHtml() {
       <button class="btn small danger" data-act="empClear">清空全部人員…</button>
       <label class="small"><input type="checkbox" data-ch="showAll" ${S.showAllEmps ? "checked" : ""}> 顯示全區域人員（${act.length} 人）</label>
     </div>
-    <div class="scrollx"><table class="list emp"><tr><th>姓名</th><th>工號</th><th>主要門市</th><th>班別</th><th>每週最多天</th><th>最晚到店</th><th>可去門市</th><th>實習</th><th>啟用</th><th></th></tr>${rows || `<tr><td colspan="10" class="muted" style="padding:16px">還沒有人員</td></tr>`}</table></div>
-    <p class="muted small">「主要門市」可以選不只一間，這個人會出現在每一間的排班裡。<b>最晚到店</b>填這個人最晚幾點能到店（沒填＝不限）：自動排班時，較早到店的人會優先排隔日到貨（NDD）打包量大的門市，較晚到店的人排時效沒那麼緊的門市；這是偏好、不是硬性規定，人手不夠或和每週天數、畫休等條件衝突時以那些為準。離職的人取消「啟用」就好，歷史班表會保留。「可去門市」不限＝主要門市底下每一家都可以排。<b>實習</b>打勾的人自動排班不會排，主管在「7. 班表」點他的格子選「實習」，指定跟誰（帶班人員）；班表上新人會看到「實習・跟 某某」，帶班人員會看到「帶 某某」。新人、帶班人員要看班表的話，把 Email 加到「設定 → 權限」的檢視者。</p></div>`;
+    <div class="scrollx"><table class="list emp"><tr><th>姓名</th><th>工號</th><th>主要門市</th><th>班別</th><th>評等</th><th>每週最多天</th><th>最晚到店</th><th>可去門市</th><th>實習</th><th>啟用</th><th></th></tr>${rows || `<tr><td colspan="11" class="muted" style="padding:16px">還沒有人員</td></tr>`}</table></div>
+    <p class="muted small">「主要門市」可以選不只一間，這個人會出現在每一間的排班裡。<b>評等</b>由主管設定（沒設＝B）：<b>A</b> 可勝任工作量較高的門市，自動排班會優先把工作量高的路線排給 A；<b>B</b> 普通；<b>C</b> 新進人員，自動排班會盡量不把他在同一週（週一～週日）排到同一家店超過 ${C_STORE_CAP} 天（避免門市指標異常），工作量低的路線優先給 C；如果守這條會漏排，就還是先排上去，並在預覽說明列出超過的人和店、班表合計欄標 ⚠，再由主管檢視調整。手動排或互換超過時也會提醒。<b>最晚到店</b>填這個人最晚幾點能到店（沒填＝不限）：自動排班時，較早到店的人會優先排隔日到貨（NDD）打包量大的門市，較晚到店的人排時效沒那麼緊的門市；這是偏好、不是硬性規定，人手不夠或和每週天數、畫休等條件衝突時以那些為準。離職的人取消「啟用」就好，歷史班表會保留。「可去門市」不限＝主要門市底下每一家都可以排。<b>實習</b>打勾的人自動排班不會排，主管在「7. 班表」點他的格子選「實習」，指定跟誰（帶班人員）；班表上新人會看到「實習・跟 某某」，帶班人員會看到「帶 某某」。新人、帶班人員要看班表的話，把 Email 加到「設定 → 權限」的檢視者。</p></div>`;
 }
 
 /* ---------- 可支援門市（人員 × 門市） ---------- */
@@ -1286,6 +1309,7 @@ const CH = {
   eName: t => { const nm = t.value.trim(); if (!nm) return render(); patchEmp(t.dataset.id, { name: nm }); },
   eCode: t => patchEmp(t.dataset.id, { code: t.value.trim().toUpperCase() }),
   eShift: t => patchEmp(t.dataset.id, { shift: t.value }),
+  eGrade: t => patchEmp(t.dataset.id, { grade: t.value }),
   eMax: t => patchEmp(t.dataset.id, { maxDays: t.value === "" ? null : +t.value }),
   eLatest: t => patchEmp(t.dataset.id, { latest: /^\d{1,2}:\d{2}$/.test(t.value) ? t.value : null }),
   eAct: t => patchEmp(t.dataset.id, { active: t.checked }),
@@ -1387,6 +1411,8 @@ function openCellEditor(eid, ds, ctx = realCtx()) {
     if ((p.shift === "am" || p.shift === "pm") && shs.some(sh => sh !== p.shift)) w.push(`${p.name}只上${SHIFT[p.shift]}`);
     const bad = allSt(cc).filter(id => storeBy(id) && !canGo(p, id));
     if (bad.length) w.push(`${p.name}可去門市不含 ${bad.map(sName).join("、")}`);
+    const co = cOver(get, p, ds, allSt(cc));
+    if (co.length) w.push(`${p.name}是 C 級（新進），這週在 ${co.map(sName).join("、")} 會超過 ${C_STORE_CAP} 天`);
     return w;
   };
   const swapHtml = () => {
@@ -1414,6 +1440,7 @@ function openCellEditor(eid, ds, ctx = realCtx()) {
         <input type="text" id="ceNote2" placeholder="${SHIFT[o]}備註（選填）" value="${esc(note2)}" style="width:100%;margin-top:8px">` : ""}</div>`;
     m.innerHTML = `<h2>${esc(e.name)}・${dLabel(ds)}</h2>
       ${av ? `<div class="avline">${AVL[av]}</div>` : ""}
+      ${(() => { const co = s === "am" || s === "pm" ? cOver(get, e, ds, [...sel, ...(x2on ? sel2 : [])]) : []; return co.length ? `<div class="warnbox small" style="padding:6px 10px;border:1px solid;border-radius:8px;margin-bottom:8px">⚠ ${esc(e.name)}是 C 級（新進人員），這週在 ${esc(co.map(sName).join("、"))} 已排 ${C_STORE_CAP} 天，再排會超過同一家店一週 ${C_STORE_CAP} 天（只是提醒，仍可儲存）</div>` : ""; })()}
       <div class="seg" style="margin:8px 0">${[["", "清空"], ["off", "休"], ["am", "早班"], ["pm", "晚班"], ["tr", "🎓 實習"]].map(([k, v]) => `<button class="${s === k ? "on" : ""}" data-s="${k}">${v}</button>`).join("")}</div>
       ${s === "tr" ? (() => { const ws = emps().filter(x => x.id !== eid && !x.trainee && (() => { const y = get(ds, x.id); return y && (y.s === "am" || y.s === "pm") && !y.tr; })());
         return `<div class="sub">選帶班人員（這天有上班的人）：新人會跟他同一班、跑一樣的門市</div><div class="picker">${ws.map(x => { const y = get(ds, x.id); return `<button class="pbtn ${tr === x.id ? "on" : ""}" data-tr="${x.id}">${esc(x.name)}<small>${SH1[y.s]}班 ${esc((y.st || []).map(sName).join("、"))}</small></button>`; }).join("") || `<span class="muted small">這天還沒有人排班，先排好帶班人員的班再來安排實習</span>`}</div>
